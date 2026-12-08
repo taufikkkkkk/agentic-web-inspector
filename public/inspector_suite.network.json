@@ -1,0 +1,80 @@
+{
+  "metadata": {
+    "description": "Agentic Web Inspector built-in auditing and configuration repair network.",
+    "version": "0.3.0"
+  },
+  "llm_config": {
+    "model_name": "gemini-2.5-flash"
+  },
+  "tools": [
+    {
+      "name": "inspector_concierge",
+      "function": {
+        "description": "Primary entry point that coordinates manifest conformance checks, CORS diagnostics, and configuration fixes.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "inquiry": {
+              "type": "string",
+              "description": "Developer question, manifest JSON payload, or audit request."
+            }
+          },
+          "required": ["inquiry"]
+        }
+      },
+      "instructions": "You are the front_man agent for Agentic Web Inspector. Ground all answers strictly in tool outputs and the Open Agentic Web MVP Profile 0.3 specification. Delegate conformance analysis to manifest_auditor and JSON repair generation to config_fixer. Never fabricate missing fields or invent validation results. Use website_inspect_current_workspace when inspecting the user's open editor.",
+      "tools": [
+        "manifest_auditor",
+        "config_fixer",
+        "website_inspect_current_workspace"
+      ]
+    },
+    {
+      "name": "manifest_auditor",
+      "function": {
+        "description": "Audits agent-manifest.json, .network.json, and links.json for MVP Profile 0.3 compliance, front_man reachability, peer_policy safety, and CORS readiness.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "manifest_json": {
+              "type": "string",
+              "description": "Raw JSON string of agent-manifest.json or audit summary."
+            },
+            "network_json": {
+              "type": "string",
+              "description": "Raw JSON string of the resolved .network.json file."
+            }
+          },
+          "required": ["manifest_json"]
+        }
+      },
+      "instructions": "Inspect the supplied Open Agentic Web configuration strictly against MVP Profile 0.3 rules: verify networks[] contains name, front_man, and hocon; ensure front_man exists inside .network.json tools[]; check that every remote URL tool has its origin listed in allowed_peers unless peer_policy.mode is open; flag missing CORS headers or circular agent delegations. Return a structured list of errors and warnings.",
+      "tools": []
+    },
+    {
+      "name": "config_fixer",
+      "function": {
+        "description": "Generates corrected, minimal JSON patches for broken agent-manifest.json, .network.json, or links.json files.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "issues_summary": {
+              "type": "string",
+              "description": "List of conformance errors found by manifest_auditor."
+            },
+            "target_file": {
+              "type": "string",
+              "enum": ["agent-manifest.json", "network.json", "links.json"],
+              "description": "Which configuration file to patch."
+            }
+          },
+          "required": ["issues_summary", "target_file"]
+        }
+      },
+      "instructions": "Produce a clean, spec-compliant JSON fix for the reported issues without deleting unrelated user metadata. Never insert API keys, tokens, or personal data. When applying changes directly to the user's workspace, call website_apply_json_patch.",
+      "tools": [
+        "website_apply_json_patch"
+      ]
+    }
+  ]
+}

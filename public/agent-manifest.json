@@ -1,0 +1,41 @@
+{
+  "spec_version": "0.3",
+  "brand": {
+    "name": "Agentic Web Inspector",
+    "description": "Browser-based conformance inspector, visual multi-agent network builder, and BYOK runtime sandbox for the Open Agentic Web."
+  },
+  "networks": [
+    {
+      "name": "inspector_suite",
+      "front_man": "inspector_concierge",
+      "hocon": "./inspector_suite.network.json",
+      "description": "Built-in multi-agent assistant for auditing Open Agentic Web manifests and generating compliant JSON fixes."
+    }
+  ],
+  "llm_router": {
+    "mode": "byok",
+    "default_provider": "gemini",
+    "default_model": "gemini-2.5-flash",
+    "supported_providers": [
+      "gemini",
+      "openai",
+      "openrouter"
+    ],
+    "note": "Visitor provides their own API key directly in the browser. Keys never leave the client tab."
+  },
+  "allowed_peers": [],
+  "peer_policy": {
+    "mode": "closed",
+    "deny_origins": [],
+    "note": "Only origins explicitly listed in allowed_peers may be contacted, and only after visitor approval on the consent card."
+  },
+  "actions": {
+    "agentTools": [
+      "inspect_current_workspace",
+      "apply_json_patch"
+    ]
+  },
+  "linking": {
+    "links_file": "./links.json"
+  }
+}
