@@ -1,8 +1,9 @@
 <script setup>
-import { ref, computed } from 'vue'
+import { ref, computed, nextTick } from 'vue'
 import { PRESETS } from './presets/index.js'
 import { inspectRemoteSite, validateWorkspace } from './core/validator.js'
 import { exportDeployBundle } from './core/exporter.js'
+import { buildConformanceBadgeSvg, buildBadgeMarkdown, buildAuditMarkdown } from './core/reportGenerator.js'
 import VisualGraph from './components/VisualGraph.vue'
 import DiffViewer from './components/DiffViewer.vue'
 import RuntimeSandbox from './components/RuntimeSandbox.vue'
@@ -33,6 +34,30 @@ const baseline = ref({
   linksRaw: linksRaw.value
 })
 
+// Editor refs for Line Numbers & Jump-to-Error
+const editorRef = ref(null)
+const gutterRef = ref(null)
+const fileInputRef = ref(null)
+const highlightedLine = ref(null)
+
+// Persistent Local Workspaces (localStorage)
+const STORAGE_KEY = 'awi_saved_projects_v1'
+function loadSavedProjectsFromStorage() {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY)
+    return raw ? JSON.parse(raw) : []
+  } catch {
+    return []
+  }
+}
+const savedProjects = ref(loadSavedProjectsFromStorage())
+const showSaveModal = ref(false)
+const newProjectName = ref('')
+
+// Report & Badge Modal
+const showReportModal = ref(false)
+const copiedBadge = ref(false)
+
 const currentEditorValue = computed({
   get() {
     if (activeTab.value === 'manifest') return manifestRaw.value
@@ -41,11 +66,20 @@ const currentEditorValue = computed({
   },
   set(val) {
     activePresetId.value = 'custom'
+    highlightedLine.value = null
     if (activeTab.value === 'manifest') manifestRaw.value = val
     else if (activeTab.value === 'network') networkRaw.value = val
     else linksRaw.value = val
   }
 })
+
+const lineCount = computed(() => Math.max(1, currentEditorValue.value.split('\n').length))
+
+function syncGutterScroll() {
+  if (gutterRef.value && editorRef.value) {
+    gutterRef.value.scrollTop = editorRef.value.scrollTop
+  }
+}
 
 const validation = computed(() =>
   validateWorkspace({
@@ -53,6 +87,18 @@ const validation = computed(() =>
     networkRaw: networkRaw.value,
     linksRaw: linksRaw.value,
     corsReport: corsReport.value
+  })
+)
+
+const badgeSvg = computed(() =>
+  buildConformanceBadgeSvg({ score: validation.value.score, status: validation.value.status })
+)
+
+const badgeMarkdown = computed(() =>
+  buildBadgeMarkdown({
+    score: validation.value.score,
+    status: validation.value.status,
+    inspectorOrigin: defaultOrigin
   })
 )
 
@@ -86,10 +132,114 @@ function loadPreset(preset) {
   activePresetId.value = preset.id
   corsReport.value = null
   probeError.value = ''
+  highlightedLine.value = null
   manifestRaw.value = JSON.stringify(preset.manifest, null, 2)
   networkRaw.value = JSON.stringify(preset.network, null, 2)
   linksRaw.value = JSON.stringify(preset.links, null, 2)
   snapshotBaseline()
+}
+
+// Local Workspace Persistence
+function openSaveProjectModal() {
+  newProjectName.value = validation.value.parsed?.manifest?.brand?.name || 'My Agentic Site'
+  showSaveModal.value = true
+}
+
+function confirmSaveProject() {
+  const name = newProjectName.value.trim()
+  if (!name) return
+  const entry = {
+    id: `proj_${Date.now()}`,
+    name,
+    score: validation.value.score,
+    updatedAt: new Date().toLocaleDateString('id-ID'),
+    manifestRaw: manifestRaw.value,
+    networkRaw: networkRaw.value,
+    linksRaw: linksRaw.value
+  }
+  savedProjects.value = [entry, ...savedProjects.value.filter((p) => p.name !== name)].slice(0, 12)
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(savedProjects.value))
+  activePresetId.value = entry.id
+  showSaveModal.value = false
+}
+
+function loadSavedProject(proj) {
+  activePresetId.value = proj.id
+  corsReport.value = null
+  manifestRaw.value = proj.manifestRaw
+  networkRaw.value = proj.networkRaw
+  linksRaw.value = proj.linksRaw
+  snapshotBaseline()
+}
+
+function deleteSavedProject(id) {
+  savedProjects.value = savedProjects.value.filter((p) => p.id !== id)
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(savedProjects.value))
+}
+
+// Import Local JSON file into active tab
+function triggerImportJson() {
+  fileInputRef.value?.click()
+}
+
+function handleImportFile(evt) {
+  const file = evt.target.files?.[0]
+  if (!file) return
+  const reader = new FileReader()
+  reader.onload = () => {
+    const text = formatIfJson(String(reader.result || ''))
+    const lower = file.name.toLowerCase()
+    if (lower.includes('manifest')) activeTab.value = 'manifest'
+    else if (lower.includes('network')) activeTab.value = 'network'
+    else if (lower.includes('links')) activeTab.value = 'links'
+    currentEditorValue.value = text
+    workspaceMode.value = 'editor'
+  }
+  reader.readAsText(file)
+  evt.target.value = ''
+}
+
+// Jump-to-Error when clicking any audit check card
+async function jumpToIssue(item) {
+  if (item.file === '.network.json') activeTab.value = 'network'
+  else if (item.file === 'links.json') activeTab.value = 'links'
+  else activeTab.value = 'manifest'
+
+  workspaceMode.value = 'editor'
+  await nextTick()
+
+  const text = currentEditorValue.value
+  const lines = text.split('\n')
+  let targetLineIdx = 0
+
+  // Extract meaningful search token from path or message
+  const pathParts = (item.path || '').replace(/\[\d+\]/g, '').split('.').filter(Boolean)
+  const quotedInMsg = item.message.match(/"([^"]+)"/)?.[1]
+  const candidates = [
+    quotedInMsg,
+    pathParts[pathParts.length - 1],
+    pathParts[0]
+  ].filter((t) => t && t !== '$' && t !== 'tools')
+
+  for (const token of candidates) {
+    const idx = lines.findIndex((l) => l.includes(token))
+    if (idx !== -1) {
+      targetLineIdx = idx
+      break
+    }
+  }
+
+  highlightedLine.value = targetLineIdx + 1
+
+  if (editorRef.value) {
+    let charStart = 0
+    for (let i = 0; i < targetLineIdx; i++) charStart += lines[i].length + 1
+    const charEnd = charStart + lines[targetLineIdx].length
+    editorRef.value.focus()
+    editorRef.value.setSelectionRange(charStart, charEnd)
+    editorRef.value.scrollTop = Math.max(0, targetLineIdx * 20 - 100)
+    syncGutterScroll()
+  }
 }
 
 function handleGraphUpdate(updated) {
@@ -133,9 +283,7 @@ function runQuickAutoFix(switchToDiff = true) {
       const targetUrl = typeof target === 'string' ? target : target?.url || ''
       try {
         const origin = new URL(targetUrl).origin
-        if (!manifest.allowed_peers.includes(origin)) {
-          manifest.allowed_peers.push(origin)
-        }
+        if (!manifest.allowed_peers.includes(origin)) manifest.allowed_peers.push(origin)
       } catch {
         // skip
       }
@@ -222,6 +370,41 @@ function handleExportZip() {
     linksRaw: linksRaw.value
   })
 }
+
+async function copyBadgeMd() {
+  try {
+    await navigator.clipboard.writeText(badgeMarkdown.value)
+    copiedBadge.value = true
+    setTimeout(() => { copiedBadge.value = false }, 1800)
+  } catch {
+    // ignore
+  }
+}
+
+function downloadMarkdownReport() {
+  const md = buildAuditMarkdown({
+    validation: validation.value,
+    corsReport: corsReport.value,
+    inspectorOrigin: defaultOrigin
+  })
+  const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = 'open-agentic-web-audit-report.md'
+  a.click()
+  URL.revokeObjectURL(url)
+}
+
+function downloadBadgeSvg() {
+  const blob = new Blob([badgeSvg.value], { type: 'image/svg+xml;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = 'open-agentic-web-badge.svg'
+  a.click()
+  URL.revokeObjectURL(url)
+}
 </script>
 
 <template>
@@ -237,12 +420,7 @@ function handleExportZip() {
 
       <form class="url-bar" @submit.prevent="runLiveInspect">
         <span class="url-prefix">TARGET URL</span>
-        <input
-          v-model="targetUrl"
-          type="text"
-          class="url-input"
-          placeholder="[https://agent-site.example.com](https://agent-site.example.com)"
-        />
+        <input v-model="targetUrl" type="text" class="url-input" placeholder="https://agent-site.example.com" />
         <button type="submit" class="btn btn-primary" :disabled="isProbing">
           {{ isProbing ? 'Probing...' : 'Inspect Live' }}
         </button>
@@ -253,7 +431,7 @@ function handleExportZip() {
           1. Inspector
         </button>
         <button class="stage-pill" :class="{ active: workspaceMode === 'graph' }" @click="workspaceMode = 'graph'">
-          2. Graph
+          2. Graph & Fed
         </button>
         <button class="stage-pill" :class="{ active: workspaceMode === 'diff' }" @click="workspaceMode = 'diff'">
           Diff {{ hasPendingDiff ? '●' : '' }}
@@ -288,6 +466,32 @@ function handleExportZip() {
           </div>
         </div>
 
+        <!-- Local Saved Projects -->
+        <div>
+          <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:7px;">
+            <span class="section-label" style="margin-bottom:0;">Saved Local Projects</span>
+            <button class="mini-link-btn" @click="openSaveProjectModal">+ Save</button>
+          </div>
+          <div v-if="savedProjects.length === 0" class="saved-empty">
+            Belum ada proyek tersimpan offline.
+          </div>
+          <div v-else class="saved-list">
+            <div
+              v-for="proj in savedProjects"
+              :key="proj.id"
+              class="saved-item"
+              :class="{ selected: activePresetId === proj.id }"
+              @click="loadSavedProject(proj)"
+            >
+              <div class="saved-name">{{ proj.name }}</div>
+              <div class="saved-actions">
+                <span class="badge info">{{ proj.score }}</span>
+                <button class="saved-del" title="Hapus" @click.stop="deleteSavedProject(proj.id)">×</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
         <div>
           <div class="section-label">Detected Topology</div>
           <div class="topology-grid">
@@ -310,16 +514,10 @@ function handleExportZip() {
           </div>
         </div>
 
-        <div v-if="validation.topology.frontMan">
-          <div class="section-label">Active Front Man</div>
-          <div class="metric-box">
-            <div style="font-family: var(--font-mono); color: var(--accent); font-size: 12px;">
-              {{ validation.topology.frontMan }}
-            </div>
-          </div>
-        </div>
-
-        <div style="margin-top: auto;">
+        <div style="margin-top: auto; display: flex; flex-direction: column; gap: 6px;">
+          <button class="btn" style="width: 100%; justify-content: center;" @click="openSaveProjectModal">
+            Save Workspace (Offline)
+          </button>
           <button class="btn btn-primary" style="width: 100%; justify-content: center;" @click="handleExportZip">
             Export Deploy Bundle (.zip)
           </button>
@@ -341,28 +539,39 @@ function handleExportZip() {
               </button>
             </div>
             <div class="editor-actions">
-              <button
-                v-if="validation.counts.errors > 0"
-                class="btn btn-fix"
-                @click="runQuickAutoFix(true)"
-              >
+              <input ref="fileInputRef" type="file" accept=".json" style="display:none" @change="handleImportFile" />
+              <button v-if="validation.counts.errors > 0" class="btn btn-fix" @click="runQuickAutoFix(true)">
                 Auto-Fix & Diff
               </button>
-              <button class="btn" @click="formatActiveTab">Format JSON</button>
-              <button class="btn" @click="handleExportZip">Export .zip</button>
+              <button class="btn" @click="triggerImportJson">Import .json</button>
+              <button class="btn" @click="formatActiveTab">Format</button>
             </div>
           </div>
 
-          <textarea
-            v-model="currentEditorValue"
-            class="code-editor"
-            spellcheck="false"
-            placeholder="Tempel isi file JSON di sini..."
-          ></textarea>
+          <div class="code-editor-wrap">
+            <div ref="gutterRef" class="line-gutter" aria-hidden="true">
+              <div
+                v-for="n in lineCount"
+                :key="n"
+                class="gutter-num"
+                :class="{ hl: highlightedLine === n }"
+              >
+                {{ n }}
+              </div>
+            </div>
+            <textarea
+              ref="editorRef"
+              v-model="currentEditorValue"
+              class="code-editor"
+              spellcheck="false"
+              placeholder="Tempel isi file JSON di sini..."
+              @scroll="syncGutterScroll"
+            ></textarea>
+          </div>
 
           <div class="editor-footer">
-            <span>Mode: Live Conformance Validation (Client-Side)</span>
-            <span>{{ currentEditorValue.split('\n').length }} lines</span>
+            <span>Tip: Klik kartu Error/Warn di kanan untuk langsung melompat ke baris JSON terkait</span>
+            <span>{{ lineCount }} lines</span>
           </div>
         </template>
 
@@ -388,6 +597,12 @@ function handleExportZip() {
           <div class="score-num" :class="validation.status">
             {{ validation.score }}<span style="font-size: 13px; opacity: 0.7">/100</span>
           </div>
+        </div>
+
+        <div class="report-bar">
+          <button class="btn" style="flex:1; justify-content:center;" @click="showReportModal = true">
+            Audit Report & README Badge
+          </button>
         </div>
 
         <div v-if="probeError" class="cors-card" style="border-color: var(--err); color: var(--err);">
@@ -444,8 +659,10 @@ function handleExportZip() {
           <div
             v-for="item in filteredChecks"
             :key="item.id"
-            class="check-item"
+            class="check-item clickable"
             :class="item.severity"
+            title="Klik untuk lompat ke baris JSON terkait"
+            @click="jumpToIssue(item)"
           >
             <div class="check-top">
               <span class="check-code">{{ item.code }}</span>
@@ -459,5 +676,49 @@ function handleExportZip() {
         </div>
       </aside>
     </main>
+
+    <!-- Save Local Workspace Modal -->
+    <div v-if="showSaveModal" class="modal-backdrop" @click.self="showSaveModal = false">
+      <div class="modal-card">
+        <div class="modal-title">Simpan Workspace ke Browser (Offline)</div>
+        <label class="drawer-label">Nama Proyek</label>
+        <input v-model="newProjectName" class="drawer-input" placeholder="contoh: Aceh Travel Agentic Site" @keyup.enter="confirmSaveProject" />
+        <div style="font-size: 11px; color: var(--text-muted); margin-top: 6px;">
+          Disimpan permanen di <code>localStorage</code> browser ini (tidak dikirim ke server).
+        </div>
+        <div class="modal-actions">
+          <button class="btn" @click="showSaveModal = false">Batal</button>
+          <button class="btn btn-primary" @click="confirmSaveProject">Simpan Proyek</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Audit Report & README Badge Modal -->
+    <div v-if="showReportModal" class="modal-backdrop" @click.self="showReportModal = false">
+      <div class="modal-card" style="width: 490px; max-width: 94%;">
+        <div class="modal-title">Conformance Badge & Audit Report</div>
+        <p style="font-size: 12px; color: var(--text-muted); margin-bottom: 12px;">
+          Sematkan badge kepatuhan MVP 0.3 ini di <code>README.md</code> repositori proyek Anda atau unduh laporan audit lengkapnya.
+        </p>
+
+        <div class="badge-preview-box" v-html="badgeSvg"></div>
+
+        <label class="drawer-label" style="margin-top: 12px;">README.md Markdown Snippet</label>
+        <pre class="hub-code" style="font-size: 11px;">{{ badgeMarkdown }}</pre>
+
+        <div class="modal-actions" style="justify-content: space-between;">
+          <div style="display:flex; gap:6px;">
+            <button class="btn" @click="downloadBadgeSvg">Download SVG</button>
+            <button class="btn" @click="downloadMarkdownReport">Download Report (.md)</button>
+          </div>
+          <div style="display:flex; gap:6px;">
+            <button class="btn btn-primary" @click="copyBadgeMd">
+              {{ copiedBadge ? 'Copied!' : 'Copy Markdown' }}
+            </button>
+            <button class="btn" @click="showReportModal = false">Tutup</button>
+          </div>
+        </div>
+      </div>
+    </div>
   </div>
 </template>

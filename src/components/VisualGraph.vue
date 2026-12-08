@@ -1,5 +1,6 @@
 <script setup>
 import { ref, computed, watch } from 'vue'
+import { crawlFederation } from '../core/federation.js'
 
 const props = defineProps({
   validation: { type: Object, required: true },
@@ -10,13 +11,40 @@ const props = defineProps({
 
 const emit = defineEmits(['update-files', 'auto-fix'])
 
+// Sub-mode: 'local' (agent graph) | 'federation' (cross-site crawler)
+const viewMode = ref('local')
+
+// Federation Crawler State
+const isCrawling = ref(false)
+const federationData = ref(null)
+
+async function runFederationCrawl() {
+  isCrawling.value = true
+  try {
+    federationData.value = await crawlFederation({
+      manifest: props.validation.parsed?.manifest,
+      network: props.validation.parsed?.network,
+      links: props.validation.parsed?.links,
+      selfOrigin: typeof window !== 'undefined' ? window.location.origin : 'http://localhost:5173'
+    })
+  } finally {
+    isCrawling.value = false
+  }
+}
+
+watch(viewMode, (mode) => {
+  if (mode === 'federation') {
+    runFederationCrawl()
+  }
+})
+
+// Local Graph State
 const positions = ref({})
 const selectedNodeId = ref(null)
 const dragging = ref(null)
 const svgRef = ref(null)
 
-// Form modal states
-const showModal = ref(null) // 'agent' | 'action' | 'peer' | null
+const showModal = ref(null)
 const newItemName = ref('')
 const newItemDesc = ref('')
 const newItemUrl = ref('https://peer-agent.example.com/agent-manifest.json')
@@ -33,7 +61,6 @@ const graphNodes = computed(() => {
   const frontAgents = agents.filter((a) => a.name === frontMan)
   const subAgents = agents.filter((a) => a.name !== frontMan)
 
-  // Column 0: Front Man
   frontAgents.forEach((a, i) => {
     nodes.push({
       id: a.name,
@@ -46,7 +73,6 @@ const graphNodes = computed(() => {
     })
   })
 
-  // Column 1: Sub Agents
   subAgents.forEach((a, i) => {
     nodes.push({
       id: a.name,
@@ -59,7 +85,6 @@ const graphNodes = computed(() => {
     })
   })
 
-  // Column 2: Website Actions & Peer Links
   const leafStartY = 55
   let leafIdx = 0
 
@@ -102,15 +127,12 @@ const graphNodes = computed(() => {
   return nodes
 })
 
-// Keep manual drag positions, auto-place new nodes
 watch(
   graphNodes,
   (nodes) => {
     const next = { ...positions.value }
     for (const n of nodes) {
-      if (!next[n.id]) {
-        next[n.id] = { x: n.defaultX, y: n.defaultY }
-      }
+      if (!next[n.id]) next[n.id] = { x: n.defaultX, y: n.defaultY }
     }
     positions.value = next
   },
@@ -151,14 +173,12 @@ const renderedEdges = computed(() => {
     .map((e, idx) => {
       const p1 = positions.value[e.source] || { x: 0, y: 0 }
       const p2 = positions.value[e.target] || { x: 0, y: 0 }
-
       const isCycle = cycleEdges.value.has(`${e.source}->${e.target}`)
       const x1 = p1.x + NODE_W
       const y1 = p1.y + NODE_H / 2
       const x2 = p2.x
       const y2 = p2.y + NODE_H / 2
 
-      // If target is to the left or stacked vertically, curve cleanly
       let path = ''
       if (x2 >= x1 - 20) {
         const dx = Math.max(55, (x2 - x1) * 0.5)
@@ -212,7 +232,6 @@ function getSvgPoint(evt) {
   return { x: evt.clientX - rect.left, y: evt.clientY - rect.top }
 }
 
-// Selected agent inspector
 const selectedAgentObj = computed(() => {
   if (!selectedNodeId.value || !parsedData.value.network?.tools) return null
   return parsedData.value.network.tools.find((t) => t.name === selectedNodeId.value) || null
@@ -256,14 +275,11 @@ function toggleToolEdge(targetId) {
     const agent = bundle.network.tools.find((t) => t.name === selectedNodeId.value)
     if (!agent) return
     if (!Array.isArray(agent.tools)) agent.tools = []
-    if (agent.tools.includes(targetId)) {
-      agent.tools = agent.tools.filter((t) => t !== targetId)
-    } else {
-      agent.tools.push(targetId)
-    }
+    if (agent.tools.includes(targetId)) agent.tools = agent.tools.filter((t) => t !== targetId)
+    else agent.tools.push(targetId)
     commitClone(bundle)
   } catch {
-    // invalid json
+    // ignore
   }
 }
 
@@ -304,9 +320,7 @@ function deleteSelectedAgent() {
     const name = selectedNodeId.value
     bundle.network.tools = bundle.network.tools.filter((t) => t.name !== name)
     for (const a of bundle.network.tools) {
-      if (Array.isArray(a.tools)) {
-        a.tools = a.tools.filter((ref) => ref !== name)
-      }
+      if (Array.isArray(a.tools)) a.tools = a.tools.filter((ref) => ref !== name)
     }
     selectedNodeId.value = null
     commitClone(bundle)
@@ -317,12 +331,8 @@ function deleteSelectedAgent() {
 
 function openAddModal(type) {
   showModal.value = type
-  newItemName.value =
-    type === 'agent' ? 'policy_checker' : type === 'action' ? 'export_report' : 'partner_peer'
-  newItemDesc.value =
-    type === 'agent'
-      ? 'Specialized sub-agent added visually from Agentic Web Inspector.'
-      : ''
+  newItemName.value = type === 'agent' ? 'policy_checker' : type === 'action' ? 'export_report' : 'partner_peer'
+  newItemDesc.value = type === 'agent' ? 'Specialized sub-agent added visually from Agentic Web Inspector.' : ''
   newItemUrl.value = 'https://peer-agent.example.com/agent-manifest.json'
   newItemParent.value = props.validation.topology.frontMan || props.validation.topology.agents[0]?.name || ''
 }
@@ -376,7 +386,6 @@ function confirmAddModal() {
       if (!bundle.links.networks[netName]) bundle.links.networks[netName] = {}
       bundle.links.networks[netName][cleanName] = newItemUrl.value.trim()
 
-      // Auto-whitelist origin in allowed_peers
       try {
         const origin = new URL(newItemUrl.value.trim()).origin
         if (!Array.isArray(bundle.manifest.allowed_peers)) bundle.manifest.allowed_peers = []
@@ -384,7 +393,7 @@ function confirmAddModal() {
           bundle.manifest.allowed_peers.push(origin)
         }
       } catch {
-        // invalid URL will be caught by validator
+        // validator flags invalid URL
       }
 
       if (parentAgent) {
@@ -405,10 +414,27 @@ function confirmAddModal() {
   <div class="graph-shell">
     <div class="graph-toolbar">
       <div class="graph-tools-left">
-        <button class="btn" @click="openAddModal('agent')">+ Add Agent</button>
-        <button class="btn" @click="openAddModal('action')">+ Add Web Action</button>
-        <button class="btn" @click="openAddModal('peer')">+ Add Peer Site</button>
-        <button class="btn" @click="resetLayout">Auto Layout</button>
+        <div class="mode-toggle">
+          <button class="mt-btn" :class="{ active: viewMode === 'local' }" @click="viewMode = 'local'">
+            Local Agent Graph
+          </button>
+          <button class="mt-btn" :class="{ active: viewMode === 'federation' }" @click="viewMode = 'federation'">
+            Cross-Site Federation Map
+          </button>
+        </div>
+
+        <template v-if="viewMode === 'local'">
+          <button class="btn" @click="openAddModal('agent')">+ Agent</button>
+          <button class="btn" @click="openAddModal('action')">+ Web Action</button>
+          <button class="btn" @click="openAddModal('peer')">+ Peer Site</button>
+          <button class="btn" @click="resetLayout">Auto Layout</button>
+        </template>
+
+        <template v-else>
+          <button class="btn btn-primary" :disabled="isCrawling" @click="runFederationCrawl">
+            {{ isCrawling ? 'Crawling Peers...' : 'Crawl Live Federation' }}
+          </button>
+        </template>
       </div>
 
       <div class="graph-tools-right">
@@ -422,128 +448,219 @@ function confirmAddModal() {
       </div>
     </div>
 
-    <div class="graph-legend">
-      <span class="leg-item"><i class="leg-line internal"></i> Internal Delegation</span>
-      <span class="leg-item"><i class="leg-line website"></i> Website Action</span>
-      <span class="leg-item"><i class="leg-line peer"></i> Cross-Site Peer</span>
-      <span class="leg-item"><i class="leg-line cycle"></i> Circular Error</span>
-      <span class="leg-tip">Drag node untuk geser • Klik node agen untuk edit koneksi</span>
-    </div>
-
-    <div class="graph-body">
-      <div
-        class="graph-canvas-wrap"
-        @pointermove="onPointerMove"
-        @pointerup="endDrag"
-        @pointerleave="endDrag"
-      >
-        <svg ref="svgRef" class="graph-svg" width="960" height="580">
-          <defs>
-            <pattern id="gridDots" width="22" height="22" patternUnits="userSpaceOnUse">
-              <circle cx="2" cy="2" r="1" fill="#232e3f" />
-            </pattern>
-            <marker id="arrow-internal" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-              <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8" />
-            </marker>
-            <marker id="arrow-website" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-              <path d="M 0 1 L 10 5 L 0 9 z" fill="#22c55e" />
-            </marker>
-            <marker id="arrow-peer" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-              <path d="M 0 1 L 10 5 L 0 9 z" fill="#a855f7" />
-            </marker>
-            <marker id="arrow-cycle" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-              <path d="M 0 1 L 10 5 L 0 9 z" fill="#ef4444" />
-            </marker>
-          </defs>
-
-          <rect width="100%" height="100%" fill="url(#gridDots)" @click="selectedNodeId = null" />
-
-          <!-- Edges -->
-          <g>
-            <path
-              v-for="edge in renderedEdges"
-              :key="edge.id"
-              :d="edge.path"
-              class="graph-edge"
-              :class="edge.kind"
-              :marker-end="`url(#arrow-${edge.kind === 'remote' ? 'peer' : edge.kind})`"
-            />
-          </g>
-
-          <!-- Nodes -->
-          <g
-            v-for="node in graphNodes"
-            :key="node.id"
-            class="graph-node"
-            :class="[node.kind, { selected: selectedNodeId === node.id }]"
-            :transform="`translate(${(positions[node.id]?.x ?? node.defaultX)}, ${(positions[node.id]?.y ?? node.defaultY)})`"
-            @pointerdown.stop="startDrag($event, node.id)"
-          >
-            <rect :width="NODE_W" :height="NODE_H" rx="8" ry="8" class="node-box" />
-            <rect width="4" :height="NODE_H" rx="2" class="node-strip" />
-            <text x="14" y="21" class="node-sub">{{ node.subtitle }}</text>
-            <text x="14" y="42" class="node-title">{{ node.label }}</text>
-            <text x="14" y="60" class="node-desc">
-              {{ (node.desc || '').length > 30 ? (node.desc || '').slice(0, 30) + '…' : (node.desc || 'No description') }}
-            </text>
-          </g>
-        </svg>
+    <!-- MODE 1: LOCAL INTERACTIVE AGENT GRAPH -->
+    <template v-if="viewMode === 'local'">
+      <div class="graph-legend">
+        <span class="leg-item"><i class="leg-line internal"></i> Internal Delegation</span>
+        <span class="leg-item"><i class="leg-line website"></i> Website Action</span>
+        <span class="leg-item"><i class="leg-line peer"></i> Cross-Site Peer</span>
+        <span class="leg-item"><i class="leg-line cycle"></i> Circular Error</span>
+        <span class="leg-tip">Drag node untuk geser • Klik node agen untuk edit koneksi</span>
       </div>
 
-      <!-- Bottom Inline Inspector Drawer when an Agent node is selected -->
-      <div v-if="selectedAgentObj" class="node-drawer">
-        <div class="drawer-head">
-          <div>
-            <span class="badge info" style="margin-right: 8px;">AGENT NODE</span>
-            <strong style="font-family: var(--font-mono);">{{ selectedAgentObj.name }}</strong>
-          </div>
-          <div style="display:flex; gap:6px;">
-            <button
-              v-if="validation.topology.frontMan !== selectedAgentObj.name"
-              class="btn"
-              @click="setAsFrontMan(selectedAgentObj.name)"
+      <div class="graph-body">
+        <div
+          class="graph-canvas-wrap"
+          @pointermove="onPointerMove"
+          @pointerup="endDrag"
+          @pointerleave="endDrag"
+        >
+          <svg ref="svgRef" class="graph-svg" width="960" height="580">
+            <defs>
+              <pattern id="gridDots" width="22" height="22" patternUnits="userSpaceOnUse">
+                <circle cx="2" cy="2" r="1" fill="#232e3f" />
+              </pattern>
+              <marker id="arrow-internal" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8" />
+              </marker>
+              <marker id="arrow-website" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#22c55e" />
+              </marker>
+              <marker id="arrow-peer" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#a855f7" />
+              </marker>
+              <marker id="arrow-cycle" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#ef4444" />
+              </marker>
+            </defs>
+
+            <rect width="100%" height="100%" fill="url(#gridDots)" @click="selectedNodeId = null" />
+
+            <g>
+              <path
+                v-for="edge in renderedEdges"
+                :key="edge.id"
+                :d="edge.path"
+                class="graph-edge"
+                :class="edge.kind"
+                :marker-end="`url(#arrow-${edge.kind === 'remote' ? 'peer' : edge.kind})`"
+              />
+            </g>
+
+            <g
+              v-for="node in graphNodes"
+              :key="node.id"
+              class="graph-node"
+              :class="[node.kind, { selected: selectedNodeId === node.id }]"
+              :transform="`translate(${(positions[node.id]?.x ?? node.defaultX)}, ${(positions[node.id]?.y ?? node.defaultY)})`"
+              @pointerdown.stop="startDrag($event, node.id)"
             >
-              Set as front_man
-            </button>
-            <button class="btn btn-danger" @click="deleteSelectedAgent">Delete Agent</button>
-            <button class="btn" @click="selectedNodeId = null">Close</button>
-          </div>
+              <rect :width="NODE_W" :height="NODE_H" rx="8" ry="8" class="node-box" />
+              <rect width="4" :height="NODE_H" rx="2" class="node-strip" />
+              <text x="14" y="21" class="node-sub">{{ node.subtitle }}</text>
+              <text x="14" y="42" class="node-title">{{ node.label }}</text>
+              <text x="14" y="60" class="node-desc">
+                {{ (node.desc || '').length > 30 ? (node.desc || '').slice(0, 30) + '…' : (node.desc || 'No description') }}
+              </text>
+            </g>
+          </svg>
         </div>
 
-        <div class="drawer-grid">
-          <div>
-            <label class="drawer-label">Function Description</label>
-            <input
-              class="drawer-input"
-              :value="selectedAgentObj.function?.description || ''"
-              @input="updateSelectedAgentField('description', $event.target.value)"
-            />
-            <label class="drawer-label" style="margin-top: 8px;">Instructions (System Prompt)</label>
-            <textarea
-              class="drawer-textarea"
-              rows="2"
-              :value="selectedAgentObj.instructions || ''"
-              @input="updateSelectedAgentField('instructions', $event.target.value)"
-            ></textarea>
+        <div v-if="selectedAgentObj" class="node-drawer">
+          <div class="drawer-head">
+            <div>
+              <span class="badge info" style="margin-right: 8px;">AGENT NODE</span>
+              <strong style="font-family: var(--font-mono);">{{ selectedAgentObj.name }}</strong>
+            </div>
+            <div style="display:flex; gap:6px;">
+              <button
+                v-if="validation.topology.frontMan !== selectedAgentObj.name"
+                class="btn"
+                @click="setAsFrontMan(selectedAgentObj.name)"
+              >
+                Set as front_man
+              </button>
+              <button class="btn btn-danger" @click="deleteSelectedAgent">Delete Agent</button>
+              <button class="btn" @click="selectedNodeId = null">Close</button>
+            </div>
           </div>
 
-          <div>
-            <label class="drawer-label">Connected Tools / Delegations (klik untuk hubungkan/putus)</label>
-            <div class="conn-chips">
-              <button
-                v-for="t in availableTargetsForSelected"
-                :key="t.id"
-                class="conn-chip"
-                :class="[t.kind, { linked: (selectedAgentObj.tools || []).includes(t.id) }]"
-                @click="toggleToolEdge(t.id)"
-              >
-                {{ (selectedAgentObj.tools || []).includes(t.id) ? '✓' : '+' }} {{ t.label }}
-              </button>
+          <div class="drawer-grid">
+            <div>
+              <label class="drawer-label">Function Description</label>
+              <input
+                class="drawer-input"
+                :value="selectedAgentObj.function?.description || ''"
+                @input="updateSelectedAgentField('description', $event.target.value)"
+              />
+              <label class="drawer-label" style="margin-top: 8px;">Instructions (System Prompt)</label>
+              <textarea
+                class="drawer-textarea"
+                rows="2"
+                :value="selectedAgentObj.instructions || ''"
+                @input="updateSelectedAgentField('instructions', $event.target.value)"
+              ></textarea>
+            </div>
+
+            <div>
+              <label class="drawer-label">Connected Tools / Delegations (klik untuk hubungkan/putus)</label>
+              <div class="conn-chips">
+                <button
+                  v-for="t in availableTargetsForSelected"
+                  :key="t.id"
+                  class="conn-chip"
+                  :class="[t.kind, { linked: (selectedAgentObj.tools || []).includes(t.id) }]"
+                  @click="toggleToolEdge(t.id)"
+                >
+                  {{ (selectedAgentObj.tools || []).includes(t.id) ? '✓' : '+' }} {{ t.label }}
+                </button>
+              </div>
             </div>
           </div>
         </div>
       </div>
-    </div>
+    </template>
+
+    <!-- MODE 2: CROSS-SITE FEDERATION MAP -->
+    <template v-else>
+      <div class="fed-shell">
+        <div v-if="isCrawling" class="fed-loading">
+          Merayapi origin peer dari links.json via CORS secara live...
+        </div>
+
+        <template v-else-if="federationData">
+          <div class="fed-stats">
+            <div class="fed-stat">
+              <span class="fed-stat-val">{{ federationData.summary.totalSites }}</span>
+              <span class="fed-stat-lbl">Sites Mapped</span>
+            </div>
+            <div class="fed-stat">
+              <span class="fed-stat-val" style="color: var(--pass);">{{ federationData.summary.onlinePeers }}</span>
+              <span class="fed-stat-lbl">CORS Online Peers</span>
+            </div>
+            <div class="fed-stat">
+              <span class="fed-stat-val" style="color: var(--warn);">{{ federationData.summary.blockedOrOffline }}</span>
+              <span class="fed-stat-lbl">Offline / CORS Blocked</span>
+            </div>
+            <div class="fed-stat">
+              <span class="fed-stat-val" style="color: var(--err);">{{ federationData.summary.policyViolations }}</span>
+              <span class="fed-stat-lbl">Policy Violations</span>
+            </div>
+          </div>
+
+          <div class="fed-canvas">
+            <!-- Root Site Card -->
+            <div class="fed-col">
+              <div class="section-label">Host Origin (Depth 0)</div>
+              <div class="fed-site-card self">
+                <div class="fed-card-top">
+                  <span class="badge info">HOST SITE</span>
+                  <span class="badge pass">LOCAL WORKSPACE</span>
+                </div>
+                <div class="fed-brand">{{ federationData.sites[0].brand }}</div>
+                <div class="fed-origin">{{ federationData.sites[0].origin }}</div>
+                <div class="fed-meta">
+                  <span>front_man: <b>{{ federationData.sites[0].frontMan }}</b></span>
+                  <span>{{ federationData.sites[0].agentCount }} agents</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="fed-arrow-col">
+              <div class="fed-arrow-line"></div>
+              <span class="fed-arrow-lbl">links.json<br/>+ CORS</span>
+              <div class="fed-arrow-line"></div>
+            </div>
+
+            <!-- Peer Sites Column -->
+            <div class="fed-col">
+              <div class="section-label">Connected Cross-Site Peers (Depth 1)</div>
+
+              <div v-if="federationData.sites.length <= 1" class="fed-empty">
+                Workspace ini belum memiliki peer lintas situs di <code>links.json</code>. Pilih preset <strong>Cross-Site Peer Network</strong> atau tambah peer lewat <strong>+ Peer Site</strong>.
+              </div>
+
+              <div v-else class="fed-peer-list">
+                <div
+                  v-for="site in federationData.sites.slice(1)"
+                  :key="site.id"
+                  class="fed-site-card"
+                  :class="site.status"
+                >
+                  <div class="fed-card-top">
+                    <span class="badge" :class="site.corsReady ? 'pass' : 'error'">
+                      {{ site.corsReady ? `CORS OK • HTTP ${site.httpStatus} (${site.latencyMs}ms)` : site.status.toUpperCase() }}
+                    </span>
+                    <span class="badge" :class="site.policyStatus === 'allowed' ? 'info' : 'error'">
+                      policy: {{ site.policyStatus }}
+                    </span>
+                  </div>
+                  <div class="fed-brand">
+                    {{ site.brand }} <span class="fed-alias">({{ site.alias }})</span>
+                  </div>
+                  <div class="fed-origin">{{ site.origin }}</div>
+                  <div class="fed-meta">
+                    <span>front_man: <b>{{ site.frontMan }}</b></span>
+                    <span>{{ site.agentCount }} agents</span>
+                  </div>
+                  <div v-if="site.error" class="fed-err">{{ site.error }}</div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </template>
+      </div>
+    </template>
 
     <!-- Add Node Modal -->
     <div v-if="showModal" class="modal-backdrop" @click.self="showModal = null">
